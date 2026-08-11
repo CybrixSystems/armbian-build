@@ -1,0 +1,146 @@
+# NVIDIA Jetson AGX Xavier Developer Kit (P2972-0000 = P2888-0001 module + P2822-0000 carrier)
+# Tegra194 / T194, 8-core Carmel, Volta GV11B (sm_72).
+#
+# Boot path: L4T UEFI already flashed to eMMC -> GRUB (EFI) -> mainline kernel.
+# NOTE: AGX Xavier keeps boot firmware in eMMC, NOT QSPI-NOR. QSPI is Xavier NX
+# and Orin. Per NVIDIA: "Jetson AGX Xavier series devices use boot firmware that
+# is stored only on internal eMMC memory".
+# We do NOT build or flash a bootloader; the devkit's existing UEFI is reused,
+# exactly like config/boards/jetson-nano.eos does for Tegra210.
+declare -g BOARD_NAME="Jetson AGX Xavier"
+declare -g BOARD_VENDOR="nvidia"
+declare -g BOARDFAMILY="uefi-arm64"
+declare -g BOARD_MAINTAINER="MateuszKrawczuk"
+declare -g INTRODUCED="2018"
+declare -g KERNEL_TARGET="current"
+declare -g KERNEL_TEST_TARGET="current"
+declare -g BOOT_LOGO=desktop
+
+# Tegra Combined UART. efi=noruntime: L4T UEFI runtime services fault after
+# ExitBootServices on T194 (same workaround jetson-nano uses on T210).
+declare -g SERIALCON="ttyTCU0"
+declare -g GRUB_CMDLINE_LINUX_DEFAULT="efi=noruntime console=ttyTCU0,115200n8 console=tty1"
+
+# Upstream DTB name. NVIDIA's own naming for the same board is
+# tegra194-p2888-0001-p2822-0000.dtb; mainline calls it p2972-0000.
+declare -g BOOT_FDT_FILE="nvidia/tegra194-p2972-0000.dtb"
+enable_extension "grub-with-dtb"
+
+# NVMe root: the devkit's M.2 slot sits behind PCIe C5 (pcie-tegra194).
+# Modules needed in initramfs before rootfs mount.
+declare -g MODULES_INITRD="nvme nvme_core pcie-tegra194 phy-tegra194-p2u"
+
+# Xavier kernel config on top of linux-uefi-arm64-current.
+# Ported 1:1 from the Yocto build's tegra-*.cfg fragments
+# (meta-tegra/recipes-kernel/linux/linux-yocto/tegra/).
+function custom_kernel_config__jetson_agx_xavier_tegra194() {
+	[[ "${BOARD}" != "jetson-agx-xavier" ]] && return 0
+	display_alert "Applying Tegra194/Xavier kernel config" "${BOARD}" "info"
+
+	# --- SoC core (tegra.cfg) ---
+	opts_y+=("ARCH_TEGRA_194_SOC" "TEGRA_IVC" "TEGRA_BPMP" "CLK_TEGRA_BPMP")
+	opts_y+=("SOC_TEGRA_PMC" "SOC_TEGRA_POWERGATE_BPMP" "SOC_TEGRA_CBB" "RESET_TEGRA_BPMP")
+	opts_y+=("TEGRA186_TIMER" "TEGRA_HSP_MBOX" "TEGRA186_GPC_DMA" "GPIO_TEGRA186")
+	opts_y+=("PINCTRL_TEGRA" "PINCTRL_TEGRA194" "ARM_TEGRA186_CPUFREQ" "ARM_TEGRA194_CPUFREQ")
+	opts_y+=("SERIAL_TEGRA" "SERIAL_TEGRA_TCU" "SERIAL_TEGRA_TCU_CONSOLE")
+	opts_y+=("I2C_TEGRA" "I2C_TEGRA_BPMP" "I2C_CHARDEV" "MMC_SDHCI_TEGRA" "RTC_DRV_TEGRA")
+	opts_y+=("HTE" "HTE_TEGRA194" "ARM_SMMU" "SRAM" "OF_OVERLAY" "OF_DYNAMIC")
+	opts_y+=("REGULATOR_FIXED_VOLTAGE" "REGULATOR_GPIO" "REGULATOR_MAX77620")
+	opts_y+=("PINCTRL_MAX77620" "GPIO_MAX77620" "MTD_SPI_NOR")
+	opts_m+=("TEGRA_HOST1X" "TEGRA_SOCTHERM" "TEGRA_BPMP_THERMAL")
+	opts_y+=("TEGRA_HOST1X_CONTEXT_BUS" "TEGRA_HOST1X_FIREWALL")
+	opts_n+=("SHADOW_CALL_STACK" "IO_STRICT_DEVMEM")
+
+	# --- CMA: nvgpu needs ~30 MB of comptags; the 32 MB default is too small ---
+	opts_y+=("DMA_CMA" "DMA_NUMA_CMA" "CMA_SIZE_SEL_MBYTES")
+	opts_val["CMA_SIZE_MBYTES"]="256"
+	opts_val["CMA_ALIGNMENT"]="8"
+
+	# --- Governors: OOT host1x drivers require "userspace" devfreq governor
+	#     present at probe time, so it must be built-in, not a module ---
+	opts_y+=("DEVFREQ_GOV_USERSPACE" "DEVFREQ_GOV_PERFORMANCE" "DEVFREQ_GOV_SIMPLE_ONDEMAND")
+	opts_y+=("DEVFREQ_THERMAL" "CPU_THERMAL" "CPU_FREQ_THERMAL")
+	opts_y+=("THERMAL_GOV_POWER_ALLOCATOR" "THERMAL_GOV_USER_SPACE")
+	opts_y+=("CPU_FREQ_GOV_USERSPACE" "CPU_FREQ_STAT")
+
+	# --- Ethernet: Xavier's on-board NIC is EQOS, driven by mainline stmmac
+	#     via the "nvidia,tegra186-eqos" glue in dwmac-dwc-qos-eth (built-in,
+	#     interface end0). The OOT nvethernet.ko DKMS builds is dead code on
+	#     T194: its of_match has no tegra194/tegra186-eqos entry and the
+	#     closed nvethernetrm blob is absent, so it can never probe. ---
+	opts_y+=("STMMAC_ETH" "STMMAC_PLATFORM" "DWMAC_DWC_QOS_ETH")
+	# The devkit PHY is a Marvell 88E1512 (the downstream L4T galen DTS
+	# carries "marvell,copper-mode" on phy@0). phy-mode is "rgmii-id", so the
+	# RX/TX clock delays are applied by the PHY driver — if marvell.ko is not
+	# loadable when built-in stmmac attaches the PHY at ifup, phylib falls
+	# back to genphy: the link comes up 1000/Full but keeps whatever RGMII
+	# timing UEFI left, which shows up as CRC errors and link flaps under
+	# load. Built-in removes that race entirely. AQUANTIA_PHY was here from
+	# the "10GbE Aquantia" rumor the Yocto notes disproved (docs/RISKS.md);
+	# dropped. DWMAC_TEGRA matches only nvidia,tegra234-mgbe — dead on T194,
+	# kept =m only as prep for future Orin boards.
+	opts_y+=("MARVELL_PHY")
+	opts_m+=("DWMAC_TEGRA")
+
+	# --- Memory controller / EMC / interconnect ---
+	# Root cause of "EQOS dies under load unless jetson_clocks": the BPMP
+	# leaves EMC at a conservative boot frequency and NOTHING in the kernel
+	# ever raises it. Our .config had "# CONFIG_MEMORY is not set", so the
+	# whole drivers/memory/tegra stack (tegra_mc + tegra186-emc, which also
+	# handles T194 via nvidia,tegra194-emc) was not even built: the
+	# interconnects = <&mc ...EQOSR &emc> paths that tegra194.dtsi declares
+	# on ethernet@2490000 had no provider. MEMORY+TEGRA_MC register the
+	# MC/EMC ICC providers and the EMC clock (plus /sys/kernel/debug/emc).
+	# On T194 the stock ICC .set is a no-op stub (only T234 has the BPMP
+	# MRQ_BWMGR_INT path), so patches 0009/0010 make the requests actually
+	# move the EMC clock floor. INTERCONNECT is already =y but keep it
+	# explicit since TEGRA_MC selects it.
+	opts_y+=("MEMORY" "TEGRA_MC" "INTERCONNECT")
+
+	# --- PCIe / NVMe (root device lives here) ---
+	opts_y+=("PCI_TEGRA" "PCIEAER")
+	opts_m+=("PCIE_TEGRA194" "PCIE_TEGRA194_HOST" "PHY_TEGRA194_P2U")
+	opts_m+=("NVME_CORE" "BLK_DEV_NVME")
+
+	# --- USB: xhci-tegra must stay a module. Built-in probes before the
+	#     rootfs (and thus the xusb firmware blob) is available. ---
+	opts_y+=("PHY_TEGRA_XUSB" "USB_XHCI_PLATFORM" "USB_GADGET" "EXTCON_USB_GPIO")
+	opts_m+=("USB_XHCI_TEGRA" "USB_TEGRA_XUDC")
+
+	# --- Display: DRM_TEGRA must remain =m; it selects the hidden
+	#     DRM_MIPI_DSI symbol that the OOT display stack links against. ---
+	opts_m+=("DRM" "DRM_TEGRA" "DRM_KMS_HELPER" "DRM_DISPLAY_HELPER")
+	opts_y+=("DRM_TEGRA_STAGING" "DRM_MIPI_DSI" "DRM_FBDEV_EMULATION")
+
+	# --- Fan / thermal (nvfancontrol + our jetson-clocks service) ---
+	opts_y+=("PWM_TEGRA" "SENSORS_PWM_FAN")
+	opts_m+=("SENSORS_LM90" "SENSORS_INA3221")
+
+	# --- Docker / nvidia-container-toolkit ---
+	opts_m+=("OVERLAY_FS" "VETH" "MACVLAN" "IPVLAN" "NETFILTER_XT_MATCH_ADDRTYPE")
+	opts_y+=("CGROUP_HUGETLB")
+
+	# --- Audio (HDMI) ---
+	opts_m+=("SND_HDA_TEGRA" "SND_SOC_TEGRA" "SND_SOC_HDMI_CODEC")
+
+	# --- Stack frame limit ---
+	# Armbian's arm64 config sets FRAME_WARN=1024; the kernel's own default for
+	# 64-bit is 2048 (lib/Kconfig.debug). NVIDIA's OOT tree builds with -Werror,
+	# so a 1040-byte frame in drivers/misc/nvscic2c-pcie/dt.c is a hard build
+	# failure here while it passes under Yocto, which uses the upstream default.
+	opts_val["FRAME_WARN"]="2048"
+
+	# --- eMMC: the Yocto fragment flags these as critical. Built as modules
+	#     the kernel cannot find /dev/mmcblk0p1 and dies in put_fs_context.
+	#     Armbian's arm64 defconfig has them =y already; assert it anyway. ---
+	opts_y+=("MMC" "MMC_BLOCK" "MMC_SDHCI" "MMC_SDHCI_PLTFM")
+
+	# --- Remaining bits from tegra.cfg / tegra-xavier.cfg / tegra-governors.cfg
+	#     that the first port missed (found by the 2026-08-06 parity audit) ---
+	opts_y+=("I2C_MUX_GPIO" "I2C_MUX_PCA954x")   # AGX devkit I2C muxes
+	opts_y+=("RTC_DRV_MAX77686" "AUDIT")
+	opts_y+=("CPU_FREQ_DEFAULT_GOV_PERFORMANCE") # Armbian defaults to schedutil
+	opts_y+=("TEGRA_CLK_DFLL" "TEGRA_TIMER" "TEGRA20_APB_DMA" "ARM_DSU_PMU")
+	opts_m+=("TEGRA_ACONNECT" "TEGRA210_ADMA")
+	opts_y+=("DRM_DISPLAY_DP_HELPER" "DRM_DISPLAY_HDMI_HELPER")
+}
