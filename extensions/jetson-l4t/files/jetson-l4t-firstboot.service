@@ -1,0 +1,27 @@
+[Unit]
+Description=Install NVIDIA L4T stack (first boot)
+Documentation=file:/usr/lib/jetson-l4t/README.md
+# The installer downloads from repo.download.nvidia.com, so it needs DNS and a
+# route, not merely a configured interface.
+After=network-online.target
+Wants=network-online.target
+# Armbian's own first-boot resizes the rootfs; running before it finishes would
+# fill a partition that is about to grow.
+After=armbian-firstrun.service
+ConditionPathExists=!/var/lib/jetson-l4t/.installed
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/jetson-l4t/jetson-l4t-install.sh
+# Building the OOT modules through DKMS on eight Carmel cores takes a while;
+# the default 90 s would kill it halfway through.
+TimeoutStartSec=3600
+# A failed install must not brick the boot — the machine comes up on mainline
+# without CUDA, and the journal says why.
+SuccessExitStatus=0
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

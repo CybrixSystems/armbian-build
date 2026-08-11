@@ -1,0 +1,63 @@
+From f0a782a5ace884ab8b9dc85cbc877f3bb19d9540 Mon Sep 17 00:00:00 2001
+From: Mateusz Krawczuk <m.krawczuk@wb.com.pl>
+Date: Tue, 10 Feb 2026 17:54:47 +0100
+Subject: [PATCH] Fix gbm_bo_get_fd to dup() and fix dumb buffer cleanup in
+ destroy
+
+gbm_bo_get_fd must return a dup'd fd (GBM convention: callers own the
+returned fd). The previous code returned the raw internal fd, which
+could be double-closed or leaked.
+
+Also fix gbm_tudrm_bo_destroy to properly clean up dumb buffer BOs:
+munmap the mapping, close the dma-buf fd, and destroy the DRM handle.
+Previously only NvBufSurface BOs were cleaned up, dumb BOs leaked.
+
+Upstream-Status: Pending
+
+Signed-off-by: Xavier Build <xavier@build.local>
+---
+ tegra_udrm_gbm.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/tegra_udrm_gbm.c b/tegra_udrm_gbm.c
+index ab1fbde..9cb9c99 100644
+--- a/tegra_udrm_gbm.c
++++ b/tegra_udrm_gbm.c
+@@ -103,7 +103,9 @@ static int
+ gbm_tudrm_bo_get_fd(struct gbm_bo *_bo)
+ {
+     struct gbm_tudrm_bo *bo = gbm_tudrm_bo(_bo);
+-    return bo->data.dmabuf_fd;
++    if (bo->data.dmabuf_fd > 0)
++        return dup(bo->data.dmabuf_fd);
++    return -1;
+ }
+ 
+ static int
+@@ -366,8 +368,22 @@ static void
+ gbm_tudrm_bo_destroy(struct gbm_bo *_bo)
+ {
+     struct gbm_tudrm_bo *bo = gbm_tudrm_bo(_bo);
+-    if (bo->data.surface)
++    if (bo->data.surface) {
+         NvBufSurfaceDestroy(bo->data.surface);
++    } else if (bo->data.handle) {
++        /* Dumb buffer: unmap, close dma-buf fd, destroy handle */
++        struct gbm_tudrm_device *dri = gbm_tudrm_device(bo->base.gbm);
++        struct drm_mode_destroy_dumb destroy_arg;
++        if (bo->data.map) {
++            munmap(bo->data.map, bo->data.size);
++            bo->data.map = NULL;
++        }
++        if (bo->data.dmabuf_fd > 0)
++            close(bo->data.dmabuf_fd);
++        memset(&destroy_arg, 0, sizeof destroy_arg);
++        destroy_arg.handle = bo->data.handle;
++        drmIoctl(dri->base.v0.fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_arg);
++    }
+     free(bo);
+ }
+ 
+-- 
+2.43.0
+

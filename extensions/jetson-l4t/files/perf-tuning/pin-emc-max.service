@@ -1,0 +1,13 @@
+[Unit]
+Description=Pin Xavier EMC clock to max rate
+After=local-fs.target
+ConditionPathExists=/sys/kernel/debug/bpmp/debug/clk/emc/max_rate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pin-emc-max
+RemainAfterExit=yes
+StandardOutput=journal
+
+[Install]
+WantedBy=multi-user.target

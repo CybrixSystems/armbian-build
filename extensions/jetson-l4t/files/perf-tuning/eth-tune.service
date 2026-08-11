@@ -1,0 +1,18 @@
+[Unit]
+Description=Tune Xavier 1 GbE EQOS (stmmac) for gigabit throughput
+# EMC must be pinned before traffic flows: at the BPMP boot fallback clock
+# the latency-bound EQOS DMA (see kernel DT patch 0008) can stall under load
+# before any per-interface tuning matters.
+After=network-pre.target pin-emc-max.service
+Before=network.target
+Wants=network-pre.target pin-emc-max.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eth-tune.sh
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Xavier fan curve (userspace; DT cooling maps cap the kernel at pwm 64)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/fan-curve
+# Fan control is a thermal safety function: if it dies, restart it.
+Restart=always
+RestartSec=5
+# Park the fan at a safe duty rather than 0 if the service is stopped.
+ExecStopPost=/bin/sh -c 'for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = pwmfan ] && echo 128 > $h/pwm1; done; true'
+
+[Install]
+WantedBy=multi-user.target

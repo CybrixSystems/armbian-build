@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply jetson_clocks at boot (max performance)
+After=multi-user.target nvfancontrol.service
+Wants=nvfancontrol.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/jetson_clocks
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
